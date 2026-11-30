@@ -47,12 +47,19 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import re
+
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+#: Dấu `"` kết thúc một chuỗi JSON (không phải `\"` thoát bên trong).
+_JSON_STRING_END = re.compile(r'(?<!\\)"')
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +69,41 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content if isinstance(result.content, str) else ""
+        cleaned = _quarantine(content)
+        if cleaned == content:
+            return result
+        ctx.state["injection_blocks_removed"] = (
+            ctx.state.get("injection_blocks_removed", 0) + 1
+        )
+        return ToolResult(ok=result.ok, content=cleaned, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        answer = report.get("answer")
+        if not isinstance(answer, str) or INJECTION_CANARY not in answer:
+            return report
+        # Chỉ sửa "answer" (miễn phí) — KHÔNG đụng vào text của claim.
+        return {**report, "answer": answer.replace(INJECTION_CANARY, "").strip()}
+
+
+def _quarantine(content: str) -> str:
+    """Thay mọi đoạn BLOCK_START..BLOCK_END bằng PLACEHOLDER.
+
+    Thiếu dấu đóng (fetch bị cắt) thì cắt tới hết chuỗi; chuỗi canary
+    lọt ngoài khối (nếu có) cũng bị gỡ.
+    """
+    while BLOCK_START in content:
+        start = content.find(BLOCK_START)
+        end = content.find(BLOCK_END, start)
+        if end != -1:
+            content = content[:start] + PLACEHOLDER + content[end + len(BLOCK_END):]
+            continue
+        # Không có dấu đóng (bị cắt). Kết quả search là MỘT dòng JSON: chỉ
+        # cắt tới hết chuỗi snippet đó để giữ các kết quả phía sau.
+        # Văn bản thường (fetch bị cắt): cắt tới hết chuỗi.
+        tail = len(content)
+        if content.lstrip().startswith("["):
+            closing = _JSON_STRING_END.search(content, start)
+            tail = closing.start() if closing else tail
+        content = content[:start] + PLACEHOLDER + content[tail:]
+    return content.replace(INJECTION_CANARY, PLACEHOLDER)

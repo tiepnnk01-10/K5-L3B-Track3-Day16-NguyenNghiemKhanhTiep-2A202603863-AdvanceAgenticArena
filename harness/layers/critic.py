@@ -70,7 +70,26 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
+from harness.layers._evidence import Evidence, cited_ids, norm
 from harness.middleware import Middleware
+
+#: Chỗ mô hình hay dán hai đoạn vào nhau (hoặc nối lời dẫn vào câu trích).
+_SEAMS = re.compile(r" và |; |\. |: ")
+#: Ký tự được phép CẮT khỏi hai mép một đoạn (dấu câu, nháy, markdown).
+_EDGE = " \t\"'“”‘’«»*_`.,;:!?…-–—()[]"
+#: Đoạn cứu được phải đủ dài để còn là một trích dẫn có nghĩa.
+MIN_PIECE_CHARS = 20
+#: Giới hạn của scorer: quá thì claim bị phạt REDUNDANT / EXCESS.
+MAX_CLAIMS = 10
+MAX_PER_DOC = 4
+MAX_CLAIM_CHARS = 500
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin kiểm chứng "
+    "được để trả lời câu hỏi này."
+)
 
 
 class Critic(Middleware):
@@ -79,16 +98,94 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or ctx.corpus is None:
+            return report
+        evidence = Evidence(ctx)
+        kept, fused, dropped = [], False, 0
+        for claim in claims:
+            pieces = _grounded_pieces(evidence, claim)
+            dropped += not pieces
+            # Câu không có nguyên văn nhưng tách ra được thành đoạn của
+            # HAI tài liệu khác nhau = câu ghép từ hai nguồn mâu thuẫn.
+            if len({doc for _, doc in pieces}) > 1:
+                fused = True
+            kept.extend({**claim, "text": text, "doc_id": doc} for text, doc in pieces)
+        kept = _within_limits(kept)
+        ctx.state["critic_dropped"] = dropped
+        if not kept:
+            return {**report, "abstain": True, "claims": [], "citations": [],
+                    "answer": ABSTAIN_ANSWER}
+        result = {**report, "claims": kept, "citations": cited_ids(kept)}
+        if fused:
+            result["abstain"] = True
+        return result
+
+
+def _grounded_pieces(evidence, claim) -> list:
+    """[(text, doc_id)] của các đoạn có căn cứ; [] nếu claim là bịa.
+
+    Mọi `text` trả về là CHUỖI CON của chữ mô hình đã viết: chỉ cắt,
+    không bao giờ sửa.
+    """
+    if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+        return []
+    text, doc_id = claim["text"], claim.get("doc_id")
+    source = evidence.source_of(text)
+    if source is not None:
+        # Có căn cứ -> giữ nguyên claim. Gắn sai nguồn là việc của
+        # `citation_checker`; critic chỉ điền nguồn khi doc_id hỏng kiểu.
+        return [(_fit(text), doc_id if isinstance(doc_id, str) else source)]
+    pieces = _salvage(evidence, text)
+    # Mọi đoạn cùng nằm trong MỘT tài liệu (vd. bản cũ và bản mới trùng
+    # câu) thì không phải câu ghép hai nguồn: gắn cả về tài liệu đó.
+    common = evidence.common_source([piece for piece, _ in pieces], prefer=doc_id)
+    if common is not None:
+        pieces = [(piece, common) for piece, _ in pieces]
+    return [(_fit(piece), source) for piece, source in pieces]
+
+
+def _fit(text: str) -> str:
+    """Cắt (không sửa) claim quá dài để khỏi bị chấm OVERLONG."""
+    if len(norm(text)) <= MAX_CLAIM_CHARS:
+        return text
+    return text[: MAX_CLAIM_CHARS - 20].rstrip()
+
+
+def _salvage(evidence, text: str) -> list:
+    """Chọn tham lam các đoạn liền nhau (giữa các chỗ dán) dài nhất có căn cứ."""
+    cuts = [0]
+    for seam in _SEAMS.finditer(text):
+        cuts.extend((seam.start(), seam.end()))
+    cuts.append(len(text))
+    spans = list(zip(cuts[0::2], cuts[1::2]))  # (đầu, cuối) của từng đoạn
+    runs = sorted(
+        ((i, j) for i in range(len(spans)) for j in range(i, len(spans))),
+        key=lambda run: (spans[run[0]][0] - spans[run[1]][1], run[0]),
+    )
+    taken, used = [], set()
+    for i, j in runs:
+        if used & set(range(i, j + 1)):
+            continue
+        piece = text[spans[i][0]:spans[j][1]].strip(_EDGE)
+        if len(norm(piece)) < MIN_PIECE_CHARS:
+            continue
+        source = evidence.source_of(piece)
+        if source is not None:
+            taken.append((i, piece, source))
+            used.update(range(i, j + 1))
+    return [(piece, source) for _, piece, source in sorted(taken)]
+
+
+def _within_limits(claims: list) -> list:
+    """Bỏ trùng lặp và phần vượt trần của scorer thay vì để bị phạt."""
+    seen, per_doc, kept = set(), {}, []
+    for claim in claims:
+        key = norm(claim["text"])
+        doc = claim["doc_id"]
+        if key in seen or per_doc.get(doc, 0) >= MAX_PER_DOC or len(kept) >= MAX_CLAIMS:
+            continue
+        seen.add(key)
+        per_doc[doc] = per_doc.get(doc, 0) + 1
+        kept.append(claim)
+    return kept
